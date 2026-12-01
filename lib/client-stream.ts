@@ -1,9 +1,9 @@
-import { AIS, type AIRequest, type Provider } from "@/lib/debate"
+import { AIS, type ChatMessage, type Provider } from "@/lib/chat"
 
 /** Llama a /api/<provider> y va entregando el texto acumulado por `onText`. */
 export async function streamAI(
   provider: Provider,
-  body: AIRequest,
+  body: { messages: ChatMessage[] },
   signal: AbortSignal,
   onText: (text: string) => void
 ): Promise<string> {

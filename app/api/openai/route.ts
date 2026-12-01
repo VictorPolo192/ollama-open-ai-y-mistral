@@ -1,3 +1,3 @@
-import { aiRoute } from "@/lib/providers"
+import { chatRoute } from "@/lib/providers"
 
-export const POST = aiRoute("openai")
+export const POST = chatRoute("openai")

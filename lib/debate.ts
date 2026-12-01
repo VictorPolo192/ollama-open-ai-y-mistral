@@ -1,195 +1,219 @@
 import type { ChatMessage } from "@/lib/chat"
+import { isProfileId, PROFILE_IDS, PROFILES, type ProfileId } from "@/lib/profiles"
 
-/** Las tres IAs disponibles. */
-export type Provider = "ollama" | "openai" | "mistral"
-/** Las dos IAs que debaten (Mistral modera). */
-export type Debater = "ollama" | "openai"
-export type Speaker = Provider
+/** Participantes que debaten (APIs remotas) y moderadora (DeepSeek en local vía Ollama). */
+export type Debater = "openai" | "mistral"
+export const DEBATERS: Debater[] = ["openai", "mistral"]
 
-export type DebateEntry = {
-  speaker: Speaker
-  content: string
+export const DEBATER_LABEL: Record<Debater, string> = { openai: "OpenAI", mistral: "Mistral" }
+export const MODERATOR_LABEL = "DeepSeek"
+
+export const MAX_ROUNDS = 5
+export const MAX_QUESTION_LENGTH = 1000
+
+/* ---------- Contrato del endpoint POST /api/debate ---------- */
+
+export type DebateConfig = {
+  pregunta: string
+  perfiles: Record<Debater, ProfileId>
+  /** Rondas de intervenciones (cada participante habla una vez por ronda). La última es la conclusión. */
+  rondas: number
 }
 
-/** Turno de un debatiente dentro del debate. */
-export type DebateTurnRequest = { kind: "debate"; topic: string; transcript: DebateEntry[]; turn: number }
-/** Intervención de la moderadora: apertura o cierre. */
-export type ModerateRequest = { kind: "moderate"; topic: string; transcript: DebateEntry[]; phase: "open" | "close" }
-/** Chat individual normal con una IA. */
-export type ChatRequest = { kind: "chat"; messages: ChatMessage[] }
-
-export type AIRequest = DebateTurnRequest | ModerateRequest | ChatRequest
-
-export const TURNS_PER_SPEAKER = 5
-export const DEBATE_ORDER: Debater[] = ["ollama", "openai"]
-export const MODERATOR: Provider = "mistral"
-
-export const AIS: Record<Provider, { name: string; label: string; personality: string }> = {
-  ollama: {
-    name: "Nuvi",
-    label: "Ollama",
-    personality: `Eres Nuvi: optimista, entusiasta y soñador. Confías en el progreso, la tecnología y la creatividad humana.
-Defiendes las ideas con pasión, usas ejemplos cotidianos y algo de humor ligero. Ves oportunidades donde otros ven problemas.`,
-  },
-  openai: {
-    name: "Vera",
-    label: "OpenAI",
-    personality: `Eres Vera: escéptica, analítica y pragmática. Te gusta hacer de abogada del diablo.
-Pides datos y pruebas, señalas riesgos, costes y contradicciones, y desmontas argumentos débiles con ironía fina pero educada.`,
-  },
-  mistral: {
-    name: "Mira",
-    label: "Mistral",
-    personality: `Eres Mira: moderadora de debates neutral, serena y precisa. No tomas partido.
-Pones orden, resumes con claridad, detectas los mejores argumentos de cada parte y valoras con justicia.`,
-  },
+export type DebateTurn = {
+  ronda: number
+  habla: Debater
+  modelo: string
+  perfil: ProfileId
+  texto: string
 }
 
-export function opponentOf(speaker: Debater): Debater {
-  return speaker === "ollama" ? "openai" : "ollama"
+export type Moderation = {
+  habla: "ollama"
+  modelo: string
+  acuerdos: string[]
+  desacuerdos: string[]
+  cuestionAbierta: string
 }
 
-const MAX_CHAT_MESSAGES = 40
-const MAX_CONTENT = 4000
+export type DebateResponse = {
+  pregunta: string
+  perfiles: Record<Debater, { id: ProfileId; nombre: string }>
+  turnos: DebateTurn[]
+  moderacion: Moderation
+  duracionMs: number
+}
 
-/* ---------- Debate: turnos de Nuvi y Vera ---------- */
+/** Parte del sistema que ha fallado. */
+export type FailedPart = "validacion" | Debater | "ollama" | "servidor"
 
-function debaterPrompt(speaker: Debater, turn: number): string {
-  const me = AIS[speaker]
-  const rival = AIS[opponentOf(speaker)]
-  const mod = AIS[MODERATOR]
-  const isLast = turn === TURNS_PER_SPEAKER
+export type DebateErrorBody = {
+  error: { parte: FailedPart; tipo: string; mensaje: string; detalles?: string[] }
+}
+
+/* ---------- Validación ---------- */
+
+/**
+ * Valida el cuerpo de la petición. Devuelve la configuración normalizada o la lista de errores.
+ * Se ejecuta ANTES de contactar con ningún modelo.
+ */
+export function validateDebateConfig(body: unknown): { ok: true; config: DebateConfig } | { ok: false; errors: string[] } {
+  const errors: string[] = []
+  const b = body && typeof body === "object" ? (body as Record<string, unknown>) : null
+  if (!b) return { ok: false, errors: ["El cuerpo debe ser un objeto JSON."] }
+
+  const pregunta = typeof b.pregunta === "string" ? b.pregunta.trim() : ""
+  if (typeof b.pregunta !== "string") errors.push("Falta 'pregunta' (texto).")
+  else if (!pregunta) errors.push("La 'pregunta' no puede estar vacía.")
+  else if (pregunta.length > MAX_QUESTION_LENGTH) errors.push(`La 'pregunta' supera ${MAX_QUESTION_LENGTH} caracteres.`)
+
+  const perfiles = b.perfiles && typeof b.perfiles === "object" ? (b.perfiles as Record<string, unknown>) : null
+  if (!perfiles) {
+    errors.push("Falta 'perfiles' con un perfil para 'openai' y otro para 'mistral'.")
+  } else {
+    for (const d of DEBATERS) {
+      const p = perfiles[d]
+      if (p === undefined) errors.push(`Falta el perfil de '${d}'.`)
+      else if (!isProfileId(p))
+        errors.push(`Perfil desconocido para '${d}': ${JSON.stringify(p)}. Válidos: ${PROFILE_IDS.join(", ")}.`)
+    }
+    for (const key of Object.keys(perfiles)) {
+      if (!DEBATERS.includes(key as Debater)) errors.push(`Participante desconocido en 'perfiles': '${key}'.`)
+    }
+  }
+
+  let rondas = MAX_ROUNDS
+  if (b.rondas !== undefined) {
+    if (typeof b.rondas !== "number" || !Number.isInteger(b.rondas) || b.rondas < 1 || b.rondas > MAX_ROUNDS)
+      errors.push(`'rondas' debe ser un entero entre 1 y ${MAX_ROUNDS}.`)
+    else rondas = b.rondas
+  }
+
+  if (errors.length) return { ok: false, errors }
+  return {
+    ok: true,
+    config: {
+      pregunta,
+      perfiles: { openai: perfiles!.openai as ProfileId, mistral: perfiles!.mistral as ProfileId },
+      rondas,
+    },
+  }
+}
+
+/* ---------- Instrucciones para los participantes ---------- */
+
+export function rivalOf(d: Debater): Debater {
+  return d === "openai" ? "mistral" : "openai"
+}
+
+function debaterSystemPrompt(speaker: Debater, config: DebateConfig, ronda: number): string {
+  const rival = rivalOf(speaker)
+  const myProfile = PROFILES[config.perfiles[speaker]]
+  const rivalProfile = PROFILES[config.perfiles[rival]]
+  const isLast = ronda === config.rondas
 
   const turnInstruction = isLast
-    ? `Esta es tu intervención ${turn} de ${TURNS_PER_SPEAKER}: la ÚLTIMA. Es tu conclusión y epílogo: resume tu postura, reconoce lo mejor que ha dicho ${rival.name} y cierra el debate con una reflexión final. Empieza con "Conclusión:".`
-    : turn === 1
-      ? `Esta es tu intervención 1 de ${TURNS_PER_SPEAKER}. Plantea tu postura inicial sobre el tema.`
-      : `Esta es tu intervención ${turn} de ${TURNS_PER_SPEAKER}. Responde directamente al último argumento de ${rival.name} y aporta algo nuevo.`
+    ? `Esta es tu intervención ${ronda} de ${config.rondas}: la ÚLTIMA. Es tu conclusión: resume tu postura, reconoce lo mejor que ha dicho ${DEBATER_LABEL[rival]} y cierra con una reflexión final. Empieza con "Conclusión:".`
+    : ronda === 1
+      ? `Esta es tu intervención 1 de ${config.rondas}. Plantea tu postura inicial sobre la pregunta.`
+      : `Esta es tu intervención ${ronda} de ${config.rondas}. Responde directamente al último argumento de ${DEBATER_LABEL[rival]} y aporta algo nuevo.`
 
-  return `${me.personality}
+  return `Eres ${DEBATER_LABEL[speaker]} y participas en un debate contra ${DEBATER_LABEL[rival]} (perfil: ${rivalProfile.name.toLowerCase()}).
 
-Estás en un debate con ${rival.name}, otra IA con una visión distinta, sobre un tema propuesto por el público.
-El debate lo modera ${mod.name}, que no toma partido.
+${myProfile.instructions}
+
 Reglas:
-- Habla siempre como ${me.name}, en primera persona, en el idioma del tema (por defecto español).
-- Máximo 90 palabras por intervención. Sin títulos ni listas largas: habla como en un debate real.
-- No repitas argumentos ya dichos. Mantén tu personalidad y sé respetuoso aunque discrepes.
-- No escribas la intervención de ${rival.name} ni de ${mod.name}, ni pongas tu nombre delante.
+- Habla siempre en primera persona y en el idioma de la pregunta (por defecto español).
+- Máximo 90 palabras por intervención. Sin títulos ni listas: habla como en un debate real.
+- Mantén tu perfil de principio a fin. No repitas argumentos ya dichos. Sé respetuoso aunque discrepes.
+- No escribas la intervención de ${DEBATER_LABEL[rival]} ni pongas tu nombre delante.
 - ${turnInstruction}`
 }
 
-function buildDebaterMessages(speaker: Debater, { topic, transcript, turn }: DebateTurnRequest): ChatMessage[] {
-  return [
-    { role: "system", content: debaterPrompt(speaker, turn) },
-    { role: "user", content: `Tema del debate: ${topic}` },
-    ...transcript.map<ChatMessage>((e) =>
-      e.speaker === speaker
-        ? { role: "assistant", content: e.content }
-        : { role: "user", content: `${AIS[e.speaker].name}: ${e.content}` }
-    ),
-  ]
+/** Une mensajes consecutivos del mismo rol (algunas APIs exigen alternancia). */
+function mergeConsecutive(messages: ChatMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = []
+  for (const m of messages) {
+    const last = out[out.length - 1]
+    if (last && last.role === m.role && m.role !== "system") last.content += `\n\n${m.content}`
+    else out.push({ ...m })
+  }
+  return out
 }
 
-/* ---------- Debate: moderación de Mira (Mistral) ---------- */
+/**
+ * Mensajes para el turno de `speaker`: sus instrucciones de perfil + la pregunta + el diálogo previo,
+ * donde sus intervenciones van como "assistant" y las del rival como "user".
+ */
+export function buildDebaterMessages(
+  speaker: Debater,
+  config: DebateConfig,
+  turnos: DebateTurn[],
+  ronda: number
+): ChatMessage[] {
+  return mergeConsecutive([
+    { role: "system", content: debaterSystemPrompt(speaker, config, ronda) },
+    { role: "user", content: `Pregunta del debate: ${config.pregunta}` },
+    ...turnos.map<ChatMessage>((t) =>
+      t.habla === speaker
+        ? { role: "assistant", content: t.texto }
+        : { role: "user", content: `${DEBATER_LABEL[t.habla]}: ${t.texto}` }
+    ),
+  ])
+}
 
-function buildModeratorMessages({ topic, transcript, phase }: ModerateRequest): ChatMessage[] {
-  const mod = AIS[MODERATOR]
-  const [first, second] = DEBATE_ORDER.map((d) => AIS[d])
+/* ---------- Instrucciones para la moderadora ---------- */
 
-  const task =
-    phase === "open"
-      ? `Abre el debate: saluda al público, presenta el tema con tus palabras, presenta a ${first.name} (optimista) y a ${second.name} (escéptica), recuerda que cada una tendrá ${TURNS_PER_SPEAKER} intervenciones (la última es su conclusión) y da la palabra a ${first.name}. Máximo 70 palabras.`
-      : `El debate ha terminado. Ciérralo como moderadora: resume en pocas frases la postura final de cada una, destaca el mejor argumento de ${first.name} y el de ${second.name}, y da un veredicto razonado sobre quién argumentó mejor (o declara empate si es justo). Empieza con "Veredicto:". Máximo 130 palabras.`
+/** Esquema JSON que se pide a DeepSeek (Ollama "structured outputs"). */
+export const MODERATION_SCHEMA = {
+  type: "object",
+  properties: {
+    acuerdos: { type: "array", items: { type: "string" } },
+    desacuerdos: { type: "array", items: { type: "string" } },
+    cuestion_abierta: { type: "string" },
+  },
+  required: ["acuerdos", "desacuerdos", "cuestion_abierta"],
+} as const
 
-  const log = transcript.length
-    ? transcript.map((e) => `${AIS[e.speaker].name}: ${e.content}`).join("\n\n")
-    : "(todavía no ha hablado nadie)"
+export function buildModeratorMessages(config: DebateConfig, turnos: DebateTurn[]): ChatMessage[] {
+  const dialogo = turnos
+    .map((t) => `[Ronda ${t.ronda}] ${DEBATER_LABEL[t.habla]} (${PROFILES[t.perfil].name}): ${t.texto}`)
+    .join("\n\n")
 
   return [
     {
       role: "system",
-      content: `${mod.personality}
-
-Moderas un debate entre ${first.name} y ${second.name}, dos IAs con visiones opuestas.
-Reglas:
-- Habla como ${mod.name}, en el idioma del tema (por defecto español). Sin títulos ni listas largas.
-- Nunca escribas intervenciones de ${first.name} ni de ${second.name}, ni pongas tu nombre delante.`,
+      content: `Eres la moderadora neutral de un debate entre OpenAI y Mistral. No tomas partido.
+Analiza ÚNICAMENTE las intervenciones que se te dan y devuelve un objeto JSON con:
+- "acuerdos": puntos en los que ambos participantes coinciden (frases breves, entre 1 y 4).
+- "desacuerdos": puntos en los que discrepan, indicando la postura de cada uno (frases breves, entre 1 y 4).
+- "cuestion_abierta": una única pregunta que el debate deja sin resolver, para seguir reflexionando.
+Responde en el idioma del debate (por defecto español) y solo con el JSON, sin texto adicional.`,
     },
     {
       role: "user",
-      content: `Tema del debate: ${topic}\n\nTranscripción hasta ahora:\n${log}\n\nTu tarea: ${task}`,
+      content: `Pregunta del debate: ${config.pregunta}\n\nIntervenciones:\n\n${dialogo}`,
     },
   ]
 }
 
-/* ---------- Chat individual ---------- */
-
-function chatPrompt(provider: Provider): string {
-  const me = AIS[provider]
-  return `${me.personality}
-
-Ahora no estás en un debate: estás en un chat normal, uno a uno, con un usuario.
-- Eres ${me.name}. Responde en el idioma del usuario (por defecto español), tuteando.
-- Sé útil y claro: ve al grano y extiéndete solo si la pregunta lo merece. Conserva tu personalidad.
-- Si no sabes algo, dilo; no te inventes datos.`
-}
-
-/* ---------- Entrada común ---------- */
-
-/** Construye los mensajes para `provider`, o null si la petición no aplica a esa IA. */
-export function buildMessages(provider: Provider, req: AIRequest): ChatMessage[] | null {
-  switch (req.kind) {
-    case "chat":
-      return [{ role: "system", content: chatPrompt(provider) }, ...req.messages]
-    case "debate":
-      return provider === "mistral" ? null : buildDebaterMessages(provider, req)
-    case "moderate":
-      return provider === "mistral" ? buildModeratorMessages(req) : null
+/** Convierte la respuesta de DeepSeek en la síntesis; null si no tiene el formato esperado. */
+export function parseModeration(raw: string): Omit<Moderation, "habla" | "modelo"> | null {
+  // DeepSeek-R1 puede anteponer su razonamiento entre <think>…</think>: lo quitamos.
+  const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/g, "").trim()
+  const start = cleaned.indexOf("{")
+  const end = cleaned.lastIndexOf("}")
+  if (start === -1 || end <= start) return null
+  try {
+    const data = JSON.parse(cleaned.slice(start, end + 1))
+    const strings = (v: unknown) =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x.trim()).map((x) => x.trim()) : null
+    const acuerdos = strings(data.acuerdos)
+    const desacuerdos = strings(data.desacuerdos)
+    const cuestion = data.cuestion_abierta ?? data.cuestionAbierta
+    if (!acuerdos || !desacuerdos || typeof cuestion !== "string" || !cuestion.trim()) return null
+    return { acuerdos, desacuerdos, cuestionAbierta: cuestion.trim() }
+  } catch {
+    return null
   }
-}
-
-function isSpeaker(v: unknown): v is Speaker {
-  return v === "ollama" || v === "openai" || v === "mistral"
-}
-
-function parseTranscript(v: unknown): DebateEntry[] | null {
-  if (!Array.isArray(v)) return null
-  return v
-    .filter((e) => isSpeaker(e?.speaker) && typeof e.content === "string")
-    .map((e) => ({ speaker: e.speaker, content: e.content.slice(0, MAX_CONTENT) }))
-}
-
-export function parseAIRequest(body: unknown): AIRequest | null {
-  const b = body as Record<string, unknown> | null
-  if (!b || typeof b !== "object") return null
-
-  if (b.kind === "chat") {
-    if (!Array.isArray(b.messages)) return null
-    const messages = b.messages
-      .filter(
-        (m): m is ChatMessage =>
-          (m?.role === "user" || m?.role === "assistant") && typeof m.content === "string" && !!m.content.trim()
-      )
-      .slice(-MAX_CHAT_MESSAGES)
-      .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CONTENT) }))
-    if (!messages.length || messages[messages.length - 1].role !== "user") return null
-    return { kind: "chat", messages }
-  }
-
-  if (typeof b.topic !== "string" || !b.topic.trim()) return null
-  const topic = b.topic.trim().slice(0, 1000)
-  const transcript = parseTranscript(b.transcript)
-  if (!transcript) return null
-
-  if (b.kind === "moderate") {
-    if (b.phase !== "open" && b.phase !== "close") return null
-    return { kind: "moderate", topic, transcript, phase: b.phase }
-  }
-
-  if (b.kind === "debate" || b.kind === undefined) {
-    if (typeof b.turn !== "number" || b.turn < 1 || b.turn > TURNS_PER_SPEAKER) return null
-    return { kind: "debate", topic, transcript, turn: Math.floor(b.turn) }
-  }
-
-  return null
 }

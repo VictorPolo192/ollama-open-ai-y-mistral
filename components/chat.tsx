@@ -2,9 +2,8 @@
 
 import { useEffect, useRef, useState } from "react"
 import { ChatInput } from "@/components/chat-input"
-import type { ChatMessage } from "@/lib/chat"
+import { AIS, type ChatMessage, type Provider } from "@/lib/chat"
 import { streamAI } from "@/lib/client-stream"
-import { AIS, type Provider } from "@/lib/debate"
 import { cn } from "@/lib/utils"
 
 /** Chat individual, uno a uno, con una sola IA. */
@@ -32,7 +31,7 @@ export function Chat({ provider }: { provider: Provider }) {
     setRunning(true)
 
     try {
-      const reply = await streamAI(provider, { kind: "chat", messages: history }, controller.signal, (partial) =>
+      const reply = await streamAI(provider, { messages: history }, controller.signal, (partial) =>
         setMessages([...history, { role: "assistant", content: partial }])
       )
       setMessages([...history, { role: "assistant", content: reply }])

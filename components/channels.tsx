@@ -3,7 +3,7 @@
 import { useState } from "react"
 import { Chat } from "@/components/chat"
 import { Debate } from "@/components/debate"
-import { AIS } from "@/lib/debate"
+import { AIS } from "@/lib/chat"
 import { cn } from "@/lib/utils"
 
 type Channel = "ollama" | "openai" | "debate"
@@ -11,7 +11,7 @@ type Channel = "ollama" | "openai" | "debate"
 const CHANNELS: { id: Channel; title: string; subtitle: string }[] = [
   { id: "ollama", title: AIS.ollama.name, subtitle: AIS.ollama.label },
   { id: "openai", title: AIS.openai.name, subtitle: AIS.openai.label },
-  { id: "debate", title: "Debate", subtitle: "Las 3 IAs" },
+  { id: "debate", title: "Debate", subtitle: "OpenAI · Mistral · DeepSeek" },
 ]
 
 /** Pestañas: chat individual con cada IA y el canal de debate conjunto. */

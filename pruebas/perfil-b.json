@@ -1,0 +1,5 @@
+{
+  "pregunta": "¿Deberían prohibirse los móviles en los institutos?",
+  "perfiles": { "openai": "optimista", "mistral": "filosofo" },
+  "rondas": 2
+}
